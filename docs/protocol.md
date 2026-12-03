@@ -15,14 +15,14 @@ Read-only, no auth required. Example:
 {
   "service": "kai-webbridge",
   "running": true,
-  "version": "0.1.0",
+  "version": "0.1.6",
   "protocol": 1,
   "host": "127.0.0.1",
   "port": 10087,
   "pid": 12345,
   "uptime_seconds": 42,
   "extension_connected": true,
-  "extension_version": "0.1.0",
+  "extension_version": "0.1.6",
   "extension_id": "jnpmdcbhngphmloogomhigkkmgebjacd",
   "extension_browser": {
     "name": "Chrome",
@@ -44,7 +44,7 @@ Read-only, no auth required. Example:
 
 ### `GET /health`
 
-`{"ok":true,"service":"kai-webbridge","version":"0.1.0"}`.
+`{"ok":true,"service":"kai-webbridge","version":"0.1.6"}`.
 
 ### `POST /command`
 
@@ -336,7 +336,7 @@ the extension slot.
 ```json
 // extension → daemon
 {"type":"hello","payload":{
-  "extensionVersion":"0.1.5",
+  "extensionVersion":"0.1.6",
   "protocol":1,
   "client":"kai-webbridge",
   "extensionId":"jnpmdcbhngphmloogomhigkkmgebjacd",
@@ -345,7 +345,7 @@ the extension slot.
 }}
 
 // daemon → extension
-{"type":"hello_ack","payload":{"daemonVersion":"0.1.5","protocol":1}}
+{"type":"hello_ack","payload":{"daemonVersion":"0.1.6","protocol":1}}
 ```
 
 A hello without `protocol: 1` and `client: "kai-webbridge"` is rejected with close code
