@@ -31,14 +31,3 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
-
-## Node.js built-ins and Chrome
-
-The daemon runs on Node.js and the extension uses Chrome extension APIs. Neither is
-bundled or redistributed by this project. Chrome for Testing, used only by the test
-suite, is downloaded separately by `scripts/fetch-chrome.mjs` under its own terms.
-
-## No proprietary assets
-
-No code, skill text, icons, screenshots, or other assets from Kimi WebBridge or any
-other browser bridge are included in this repository.

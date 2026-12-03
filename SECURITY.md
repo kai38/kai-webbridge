@@ -1,5 +1,14 @@
 # Security Policy
 
+## Trust model
+
+- The daemon runs as your OS user and accepts commands from any process that can reach
+  `127.0.0.1:10087`.
+- The extension holds Chromium's `debugger` permission and can read or modify attached
+  tabs, including logged-in sites.
+- The agent is trusted like a person at your keyboard. There is no sandbox between the
+  agent, the daemon, and the browser.
+
 ## Supported versions
 
 The latest `0.x` release on `main` receives security fixes. There are no long-term
@@ -49,6 +58,6 @@ Out of scope:
 - `/command` ignores requests that carry an `Origin` header (anti-CSRF).
 - The optional bearer token protects both HTTP commands and the extension WebSocket.
 - The extension requires the `debugger` permission, so it can read and modify any tab.
-  This is disclosed in the README and [docs/security.md](docs/security.md).
+  This is disclosed in the README and in the Chrome Web Store listing.
 - A second browser connection is refused with WebSocket close code `4409`; a foreign
   extension protocol is refused with `4400`.

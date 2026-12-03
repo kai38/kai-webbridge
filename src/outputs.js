@@ -5,17 +5,58 @@ import { fileTimestamp, sanitizeFilename } from "./util.js";
 
 const SCREENSHOT_MAX_BYTES = 50 * 1024 * 1024;
 const PDF_MAX_BYTES = 100 * 1024 * 1024;
+const PRUNE_EVERY_MS = 60 * 60 * 1000;
+const OWN_SCREENSHOT_RE = /^screenshot_.+\.(?:png|jpg)$/;
 
 /**
  * Converts base64 payloads from the extension into files on disk and returns
  * paths. Keeping binary data out of the model context is a core design rule.
  */
 export class OutputStore {
-  constructor({ baseDir, logger }) {
+  constructor({ baseDir, logger, retentionHours = 24 }) {
     this.baseDir = baseDir;
     this.logger = logger;
     this.screenshotDir = path.join(baseDir, "kai-webbridge-screenshots");
     this.pdfDir = path.join(baseDir, "kai-webbridge-pdfs");
+    this.retentionMs = Number(retentionHours) > 0 ? Number(retentionHours) * 60 * 60 * 1000 : 0;
+    this.lastPrune = 0;
+  }
+
+  /**
+   * Delete screenshots this store named itself once they are older than the
+   * retention window. Caller-supplied paths and PDFs are never touched.
+   */
+  async prune(now = Date.now()) {
+    if (!this.retentionMs) return 0;
+    this.lastPrune = now;
+    let entries;
+    try {
+      entries = await fs.readdir(this.screenshotDir, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !OWN_SCREENSHOT_RE.test(entry.name)) continue;
+      const file = path.join(this.screenshotDir, entry.name);
+      try {
+        const stat = await fs.stat(file);
+        if (now - stat.mtimeMs > this.retentionMs) {
+          await fs.rm(file, { force: true });
+          removed += 1;
+        }
+      } catch {
+        /* raced with another cleanup */
+      }
+    }
+    if (removed) this.logger?.debug(`pruned ${removed} old screenshot(s) from ${this.screenshotDir}`);
+    return removed;
+  }
+
+  #maybePrune() {
+    if (!this.retentionMs || Date.now() - this.lastPrune < PRUNE_EVERY_MS) return;
+    this.lastPrune = Date.now();
+    void this.prune().catch(() => undefined);
   }
 
   async process(action, data, args = {}) {
@@ -51,6 +92,7 @@ export class OutputStore {
         ? path.resolve(args.path)
         : path.join(this.screenshotDir, `screenshot_${fileTimestamp()}.${format === "jpeg" ? "jpg" : "png"}`);
     await this.#write(target, buffer);
+    this.#maybePrune();
     return {
       format,
       path: target,

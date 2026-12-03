@@ -12,7 +12,7 @@ The extension uses Chromium's `debugger`, `tabs`, `tabGroups`, `storage`, and `a
 APIs. While a command is running it can access:
 
 - tab titles, URLs, and tab-group membership;
-- the page's accessibility tree and DOM;
+- the page's DOM: its text, structure, and form field values;
 - screenshots and PDF renderings of the page;
 - page JavaScript execution results;
 - network request metadata, when network capture is explicitly started.

@@ -10,6 +10,8 @@ export const DEFAULTS = Object.freeze({
   commandTimeoutMs: 120000,
   maxBodyBytes: 2 * 1024 * 1024,
   outputDir: os.tmpdir(),
+  // Screenshots the daemon names itself are deleted after this many hours (0 keeps them).
+  outputRetentionHours: 24,
   logLevel: "info",
 });
 
@@ -72,7 +74,7 @@ function validate(config) {
   if (config.token != null && (typeof config.token !== "string" || config.token.length > 512)) {
     throw new Error("invalid token: expected a string under 512 characters");
   }
-  for (const key of ["extensionWaitMs", "commandTimeoutMs", "maxBodyBytes"]) {
+  for (const key of ["extensionWaitMs", "commandTimeoutMs", "maxBodyBytes", "outputRetentionHours"]) {
     const value = Number(config[key]);
     if (!Number.isFinite(value) || value < 0) throw new Error(`invalid ${key}`);
     config[key] = value;

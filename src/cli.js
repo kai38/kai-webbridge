@@ -12,6 +12,7 @@ import {
   loadConfig,
   logPath,
   pidPath,
+  readConfigFile,
   statusUrl,
 } from "./config.js";
 import { Daemon } from "./daemon.js";
@@ -289,9 +290,31 @@ async function installExtension() {
   return target;
 }
 
+/**
+ * Save the connection flags given to setup so later `start`/`restart` runs,
+ * which read only the config file, keep the same port and token.
+ */
+async function persistSetupFlags(config, flags) {
+  const keys = Object.keys(configOverrides(flags));
+  if (keys.length === 0) return null;
+  const file = configPath();
+  const next = { ...readConfigFile(file) };
+  for (const key of keys) next[key] = config[key];
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  // The file can hold the token, so keep it private to the user.
+  await fsp.writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  await fsp.rename(temp, file);
+  return { file, keys };
+}
+
 async function setup(config, flags) {
   ensureHome();
   process.stdout.write(`Kai WebBridge v${VERSION} setup\n\n`);
+  const saved = await persistSetupFlags(config, flags);
+  if (saved) {
+    process.stdout.write(`saved ${saved.keys.join(", ")} → ${saved.file}\n`);
+  }
   const extensionPath = await installExtension();
   if (flags["no-skill"]) {
     process.stdout.write("skipped skill install (--no-skill)\n");

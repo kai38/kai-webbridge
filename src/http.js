@@ -3,6 +3,8 @@ import { URL } from "node:url";
 import { BridgeError, errorPayload, okPayload } from "./protocol.js";
 import { safeEqual } from "./util.js";
 
+const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/;
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -13,20 +15,37 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+// How much of an oversized body is read and thrown away so the client still
+// receives the 413. Closing the socket while the client is still sending makes
+// it see a connection reset instead of the response.
+const DRAIN_LIMIT_BYTES = 64 * 1024 * 1024;
+
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let tooLarge = false;
+    const tooLargeError = () =>
+      new BridgeError("payload_too_large", `request body exceeds ${limit} bytes`, { status: 413 });
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size > limit) {
-        reject(new BridgeError("payload_too_large", `request body exceeds ${limit} bytes`, { status: 413 }));
-        req.destroy();
+      if (!tooLarge && size > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+      }
+      if (!tooLarge) {
+        chunks.push(chunk);
         return;
       }
-      chunks.push(chunk);
+      if (size > limit + DRAIN_LIMIT_BYTES) {
+        reject(tooLargeError());
+        req.destroy();
+      }
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => {
+      if (tooLarge) reject(tooLargeError());
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    });
     req.on("error", reject);
   });
 }
@@ -121,6 +140,15 @@ export function createHttpServer({ daemon, config, logger }) {
       return;
     }
     if (url.pathname !== "/ws") {
+      socket.destroy();
+      return;
+    }
+    // Only the extension may hold the single WebSocket slot. Without this a
+    // web page could take it before the extension reconnects and receive every
+    // tool call intended for the browser.
+    const origin = req.headers.origin;
+    if (origin !== undefined && !EXTENSION_ORIGIN_RE.test(String(origin))) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       socket.destroy();
       return;
     }

@@ -17,6 +17,15 @@ function isTimestamp(value) {
   );
 }
 
+function isBrowserEpoch(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value);
+}
+
+function normalizeBrowserEpoch(value) {
+  if (value === undefined || value === null) return null;
+  return isBrowserEpoch(value) ? value : undefined;
+}
+
 /**
  * Validate and normalize one persisted session record. Returns null when the
  * record is malformed so callers can skip it without failing the whole load.
@@ -39,12 +48,15 @@ export function normalizeSessionRecord(entry) {
   if (entry.current !== null && !isTabId(entry.current)) return null;
   if (typeof entry.borrowed !== "boolean") return null;
   if (!isTimestamp(entry.createdAt) || !isTimestamp(entry.updatedAt)) return null;
+  const browserEpoch = normalizeBrowserEpoch(entry.browserEpoch);
+  if (browserEpoch === undefined) return null;
 
   return {
     name,
     owned,
     current: entry.current,
     borrowed: entry.borrowed,
+    ...(browserEpoch ? { browserEpoch } : {}),
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt,
   };
@@ -60,7 +72,7 @@ export class SessionStore {
     this.sessions = new Map();
   }
 
-  ensure(name) {
+  ensure(name, browserEpoch = null) {
     let session = this.sessions.get(name);
     if (!session) {
       session = {
@@ -68,10 +80,13 @@ export class SessionStore {
         owned: new Set(),
         current: null,
         borrowed: false,
+        browserEpoch: isBrowserEpoch(browserEpoch) ? browserEpoch : null,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
       this.sessions.set(name, session);
+    } else if (isBrowserEpoch(browserEpoch) && !session.browserEpoch) {
+      session.browserEpoch = browserEpoch;
     }
     return session;
   }
@@ -130,17 +145,29 @@ export class SessionStore {
           }
         }
         break;
-      case "close_tab":
-        if (data?.closed) {
+      case "close_tab": {
+        const closedId = Number.isInteger(data?.tabId) ? data.tabId : null;
+        if (closedId != null) {
+          session.owned.delete(closedId);
+          if (session.current === closedId) {
+            session.current = session.owned.values().next().value ?? null;
+            if (session.current == null) session.borrowed = false;
+          }
+        } else if (data?.closed) {
+          // Older extensions do not report which tab was closed.
           if (session.current != null) session.owned.delete(session.current);
           session.current = session.owned.values().next().value ?? null;
           session.borrowed = false;
         }
         break;
+      }
       case "close_session":
-        session.owned.clear();
-        session.current = null;
-        session.borrowed = false;
+        // A partial close keeps the binding; tab_closed events prune what did close.
+        if (!Array.isArray(data?.failed) || data.failed.length === 0) {
+          session.owned.clear();
+          session.current = null;
+          session.borrowed = false;
+        }
         break;
       default:
         break;
@@ -164,6 +191,24 @@ export class SessionStore {
     }
   }
 
+  /** Clear tab ids when the browser itself was restarted. */
+  applyBrowserEpoch(browserEpoch) {
+    if (!isBrowserEpoch(browserEpoch)) return 0;
+    let changed = 0;
+    for (const session of this.sessions.values()) {
+      if (session.browserEpoch === browserEpoch) continue;
+      if (session.owned.size > 0 || session.current !== null) {
+        session.owned.clear();
+        session.current = null;
+        session.borrowed = false;
+      }
+      session.browserEpoch = browserEpoch;
+      session.updatedAt = Date.now();
+      changed += 1;
+    }
+    return changed;
+  }
+
   /** Plain JSON snapshot suitable for persistence. */
   toJSON() {
     return [...this.sessions.values()].map((session) => ({
@@ -171,6 +216,7 @@ export class SessionStore {
       owned: [...session.owned],
       current: session.current,
       borrowed: session.borrowed,
+      ...(session.browserEpoch ? { browserEpoch: session.browserEpoch } : {}),
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     }));
@@ -192,6 +238,7 @@ export class SessionStore {
         owned: new Set(record.owned),
         current: record.current,
         borrowed: record.borrowed,
+        browserEpoch: record.browserEpoch ?? null,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
       });

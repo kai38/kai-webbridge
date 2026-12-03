@@ -46,6 +46,61 @@ test("close_tab promotes another owned tab; close_session clears", () => {
   assert.equal(store.get("t").owned.size, 0);
 });
 
+test("close_tab removes the reported tab without forgetting the current tab", () => {
+  const store = new SessionStore();
+  store.observe("t", "navigate", { tabId: 1 });
+  store.observe("t", "navigate", { tabId: 2 });
+
+  store.observe("t", "close_tab", { tabId: 1, closed: true });
+
+  assert.deepEqual([...store.get("t").owned], [2]);
+  assert.equal(store.get("t").current, 2);
+});
+
+test("a partial close_session keeps tab state for the tab_closed events", () => {
+  const store = new SessionStore();
+  store.observe("t", "navigate", { tabId: 1 });
+  store.observe("t", "navigate", { tabId: 2 });
+
+  store.observe("t", "close_session", { success: false, failed: [2] });
+
+  assert.deepEqual([...store.get("t").owned], [1, 2]);
+  assert.equal(store.get("t").current, 2);
+});
+
+test("a browser epoch change clears persisted tab ids", () => {
+  const store = new SessionStore();
+  store.observe("t", "navigate", { tabId: 7 });
+  store.ensure("t", "epoch-one-123");
+
+  assert.equal(store.applyBrowserEpoch("epoch-one-123"), 0);
+  assert.equal(store.get("t").current, 7);
+
+  assert.equal(store.applyBrowserEpoch("epoch-two-456"), 1);
+  assert.equal(store.get("t").current, null);
+  assert.equal(store.get("t").owned.size, 0);
+  assert.equal(store.get("t").browserEpoch, "epoch-two-456");
+});
+
+test("restore accepts a browser epoch and rejects malformed epochs", () => {
+  const store = new SessionStore();
+  const base = {
+    name: "t",
+    owned: [1],
+    current: 1,
+    borrowed: false,
+    browserEpoch: "epoch-12345678",
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  assert.equal(store.restore([base]), 1);
+  assert.equal(store.get("t").browserEpoch, "epoch-12345678");
+
+  const invalid = new SessionStore();
+  assert.equal(invalid.restore([{ ...base, name: "bad", browserEpoch: "no spaces allowed" }]), 0);
+});
+
 test("pruneTab removes a closed tab from every session", () => {
   const store = new SessionStore();
   store.observe("a", "navigate", { tabId: 5 });

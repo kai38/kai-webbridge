@@ -1,13 +1,18 @@
-import { getSettings } from "./settings.js";
+import { getBrowserEpoch, getSettings } from "./settings.js";
 import { detectBrowser } from "./browser.js";
 
-const RETRY_DELAYS = [1000, 3000, 10000, 20000];
+// Retrying a refused localhost connection costs nothing, so stay quick: a
+// restarted daemon is picked up within seconds. Once the service worker is
+// asleep, the 30 s alarm takes over.
+const RETRY_DELAYS = [500, 1000, 2000, 3000, 5000];
 const STALE_AFTER_MS = 90000;
-const PING_EVERY_MS = 45000;
+// Chrome suspends an idle extension service worker after 30 s. WebSocket
+// traffic counts as activity, so ping well inside that window.
+const PING_EVERY_MS = 20000;
 
 /**
- * MV3 service worker WebSocket client. The daemon sends a JSON ping every 30 s;
- * that traffic also keeps the service worker alive. A chrome.alarm reconnects
+ * MV3 service worker WebSocket client. The daemon and the extension each send
+ * a JSON ping every 20 s; that traffic also keeps the service worker alive. A chrome.alarm reconnects
  * after the worker has been suspended.
  */
 export class Connection {
@@ -25,11 +30,13 @@ export class Connection {
     this.lastError = null;
     this.connectedAt = null;
     this.browser = null;
+    this.browserEpoch = null;
     this.opening = false;
   }
 
   async start() {
     this.browser = await detectBrowser().catch(() => null);
+    this.browserEpoch = await getBrowserEpoch().catch(() => null);
     this.settings = await getSettingsSafe();
     await this.reconcile(true);
   }
@@ -103,6 +110,7 @@ export class Connection {
           protocol: 1,
           client: "kai-webbridge",
           extensionId: chrome.runtime.id,
+          ...(this.browserEpoch ? { browserEpoch: this.browserEpoch } : {}),
           ...(this.browser ? { browser: this.browser } : {}),
         },
       });

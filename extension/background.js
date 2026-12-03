@@ -1,5 +1,6 @@
 import { Connection } from "./lib/connection.js";
 import { forgetTab } from "./lib/cdp.js";
+import { forgetNetwork } from "./lib/network.js";
 import { getSettings, saveSettings } from "./lib/settings.js";
 import { runTool } from "./lib/tools.js";
 
@@ -52,6 +53,7 @@ chrome.action.onClicked.addListener(() => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   forgetTab(tabId);
+  forgetNetwork(tabId);
   connection.send({ type: "event", event: "tab_closed", payload: { tabId } });
 });
 

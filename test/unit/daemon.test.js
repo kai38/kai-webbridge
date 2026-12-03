@@ -10,6 +10,7 @@ import { loadConfig } from "../../src/config.js";
 import { createLogger } from "../../src/util.js";
 
 const silent = createLogger("silent");
+const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 async function startDaemon(overrides = {}) {
   if (!process.env.KAI_WEBRIDGE_HOME) {
@@ -85,6 +86,25 @@ test("http status, method, origin guard, and bad json", async (t) => {
   assert.equal((await badJson.json()).error.code, "bad_request");
 });
 
+test("an oversized command body gets a 413 response, not a connection reset", async (t) => {
+  const { daemon, base } = await startDaemon({ maxBodyBytes: 1024 });
+  t.after(() => daemon.stop());
+
+  const response = await fetch(`${base}/command`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "evaluate", args: { code: "x".repeat(256 * 1024) } }),
+  });
+  assert.equal(response.status, 413);
+  const payload = await response.json();
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, "payload_too_large");
+
+  // The connection stays usable for the next request.
+  const status = await fetch(`${base}/status`);
+  assert.equal(status.status, 200);
+});
+
 test("token auth protects commands but not status", async (t) => {
   const { daemon, base } = await startDaemon({ token: "sekret" });
   t.after(() => daemon.stop());
@@ -131,6 +151,51 @@ test("second browser is rejected with close code 4409", async (t) => {
   const [code] = await closed;
   assert.equal(code, 4409);
   first.close();
+});
+
+test("websocket upgrade rejects web page origins but accepts the extension", async (t) => {
+  const { daemon, base } = await startDaemon();
+  t.after(() => daemon.stop());
+  const wsBase = base.replace(/^http/, "ws");
+
+  const rejected = new WebSocket(`${wsBase}/ws`, { origin: "https://evil.example" });
+  const rejection = await new Promise((resolve) => {
+    rejected.once("error", resolve);
+    rejected.once("open", () => resolve(new Error("unexpected open")));
+  });
+  assert.match(String(rejection.message), /403/);
+  rejected.terminate();
+
+  const allowed = new WebSocket(`${wsBase}/ws?client=test`, {
+    origin: `chrome-extension://${"a".repeat(32)}`,
+  });
+  await once(allowed, "open");
+  const ack = await hello(allowed);
+  assert.equal(ack.type, "hello_ack");
+  allowed.close();
+});
+
+test("a new browser epoch clears persisted tab ids", async (t) => {
+  const { daemon, base } = await startDaemon();
+  t.after(() => daemon.stop());
+
+  const first = await wsConnect(base);
+  await hello(first, { browserEpoch: "epoch-one-123" });
+  daemon.sessions.ensure("demo", "epoch-one-123");
+  daemon.sessions.observe("demo", "navigate", { tabId: 42 });
+  assert.equal(daemon.sessions.get("demo").current, 42);
+
+  first.close();
+  await once(first, "close");
+  await tick();
+
+  const second = await wsConnect(base);
+  await hello(second, { browserEpoch: "epoch-two-456" });
+  await tick();
+
+  assert.equal(daemon.sessions.get("demo").current, null);
+  assert.equal(daemon.sessions.get("demo").browserEpoch, "epoch-two-456");
+  second.close();
 });
 
 test("commands round-trip through a fake extension and inject session state", async (t) => {

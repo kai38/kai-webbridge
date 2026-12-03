@@ -21,7 +21,11 @@ export class Daemon {
       ? new SessionPersistence(this.sessionFile, { logger: this.logger })
       : null;
     this.sessionsLoaded = false;
-    this.outputs = new OutputStore({ baseDir: config.outputDir, logger: this.logger });
+    this.outputs = new OutputStore({
+      baseDir: config.outputDir,
+      logger: this.logger,
+      retentionHours: config.outputRetentionHours,
+    });
     this.hub = new Hub({
       version: VERSION,
       extensionWaitMs: config.extensionWaitMs,
@@ -30,6 +34,7 @@ export class Daemon {
       port: config.port,
     });
     this.hub.on("extension-event", (message) => this.#onExtensionEvent(message));
+    this.hub.on("ready", (client) => this.#onExtensionReady(client));
     this.server = null;
     this.startedAt = null;
     this.port = config.port;
@@ -85,7 +90,7 @@ export class Daemon {
 
   async execute(body) {
     const cmd = normalizeCommand(body);
-    const session = this.sessions.ensure(cmd.session);
+    const session = this.sessions.ensure(cmd.session, this.hub.client?.browserEpoch ?? null);
     if (session.borrowed && cmd.action === "close_tab" && cmd.args.force !== true) {
       throw new BridgeError(
         "tab_not_owned",
@@ -168,6 +173,15 @@ export class Daemon {
     } catch (error) {
       this.logger.warn(`could not queue session save: ${error.message}`);
     }
+  }
+
+  #onExtensionReady(client) {
+    const epoch = client?.browserEpoch;
+    if (!epoch) return;
+    const changed = this.sessions.applyBrowserEpoch(epoch);
+    if (changed === 0) return;
+    this.logger.info(`browser epoch changed; cleared tab state for ${changed} session(s)`);
+    this.#saveSessions();
   }
 
   #onExtensionEvent(message) {

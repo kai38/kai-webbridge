@@ -4,16 +4,36 @@ import { BridgeError } from "./protocol.js";
 import { browserLabel, mergeBrowser, parseUserAgent } from "./browser.js";
 import { PROTOCOL_VERSION } from "./version.js";
 
-const MAX_PAYLOAD_BYTES = 10 * 1024 * 1024;
-const HEARTBEAT_INTERVAL_MS = 30000;
+// Screenshots and PDFs arrive base64-encoded in one message (outputs.js allows
+// up to 50 MB and 100 MB decoded). A smaller limit makes the socket close with
+// 1009 and drops every pending command.
+const MAX_PAYLOAD_BYTES = 160 * 1024 * 1024;
+// Stay inside the 30 s idle window of the extension service worker.
+const HEARTBEAT_INTERVAL_MS = 20000;
 const HEARTBEAT_DEAD_MS = 90000;
 const HELLO_TIMEOUT_MS = 5000;
+const BROWSER_EPOCH_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 function toText(raw) {
   if (typeof raw === "string") return raw;
   if (Buffer.isBuffer(raw)) return raw.toString("utf8");
   if (Array.isArray(raw)) return Buffer.concat(raw).toString("utf8");
   return String(raw);
+}
+
+function redactUrl(url) {
+  try {
+    const parsed = new URL(String(url), "ws://127.0.0.1");
+    return parsed.search ? `${parsed.pathname}?<redacted>` : parsed.pathname;
+  } catch {
+    return String(url).split("?")[0];
+  }
+}
+
+function closeReason(text) {
+  // WebSocket close reasons are limited to 123 UTF-8 bytes. Keep the text
+  // printable and ASCII-only so a non-ASCII browser label cannot exceed it.
+  return String(text).replace(/[^\x20-\x7e]/g, "?").slice(0, 120);
 }
 
 /**
@@ -43,7 +63,7 @@ export class Hub extends EventEmitter {
     if (this.client && this.client.ws.readyState === WebSocket.OPEN) {
       const holder = browserLabel(this.client.browser);
       this.logger?.warn(`refusing a second extension connection; ${holder} already holds the slot`);
-      ws.close(4409, `another browser is already connected (${holder})`.slice(0, 120));
+      ws.close(4409, closeReason(`another browser is already connected (${holder})`));
       return;
     }
     if (this.client) {
@@ -58,6 +78,7 @@ export class Hub extends EventEmitter {
       ready: false,
       extensionVersion: null,
       extensionId: null,
+      browserEpoch: null,
       browser: parseUserAgent(req?.headers?.["user-agent"]),
       connectedAt: Date.now(),
       lastPong: Date.now(),
@@ -65,7 +86,7 @@ export class Hub extends EventEmitter {
       helloTimer: null,
     };
     this.client = client;
-    this.logger?.info(`extension socket opened ${client.url}`);
+    this.logger?.info(`extension socket opened ${redactUrl(client.url)}`);
 
     ws.on("message", (raw) => {
       let message;
@@ -126,6 +147,10 @@ export class Hub extends EventEmitter {
         client.extensionId =
           typeof hello.extensionId === "string" && /^[a-p]{32}$/.test(hello.extensionId)
             ? hello.extensionId
+            : null;
+        client.browserEpoch =
+          typeof hello.browserEpoch === "string" && BROWSER_EPOCH_RE.test(hello.browserEpoch)
+            ? hello.browserEpoch
             : null;
         client.lastPong = Date.now();
         clearTimeout(client.helloTimer);
@@ -262,6 +287,7 @@ export class Hub extends EventEmitter {
       connected: Boolean(client?.ready && client.ws.readyState === WebSocket.OPEN),
       extension_version: client?.extensionVersion ?? null,
       extension_id: client?.extensionId ?? null,
+      browser_epoch: client?.browserEpoch ?? null,
       browser: client?.browser ?? null,
       connected_at: client ? new Date(client.connectedAt).toISOString() : null,
     };

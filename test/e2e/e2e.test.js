@@ -5,13 +5,27 @@ import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
-const EXTENSION = path.join(ROOT, "extension");
+const EXTENSION_SOURCE = path.join(ROOT, "extension");
 const BIN = path.join(ROOT, "bin", "kai-webbridge.js");
-const PORT = Number(process.env.KWB_E2E_PORT ?? 10087);
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+// A private port, so the test never collides with a daemon the developer runs.
+const PORT = Number(process.env.KWB_E2E_PORT ?? (await freePort()));
 const BASE = `http://127.0.0.1:${PORT}`;
 const CACHE_CHROME = path.join(
   ROOT,
@@ -58,6 +72,12 @@ function pickChrome() {
   return null;
 }
 
+function idOf(elements, pattern) {
+  const match = new RegExp(`@(\\d+) ${pattern}`).exec(elements ?? "");
+  assert.ok(match, `no element matching ${pattern} in:\n${elements}`);
+  return Number(match[1]);
+}
+
 async function command(action, args = {}, session = "e2e") {
   const response = await fetch(`${BASE}/command`, {
     method: "POST",
@@ -86,6 +106,13 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
   }
 
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "kwb-e2e-"));
+  // Load a copy of the extension whose default daemon URL is the private port.
+  const EXTENSION = path.join(tmp, "extension");
+  await fsp.cp(EXTENSION_SOURCE, EXTENSION, { recursive: true });
+  const settingsFile = path.join(EXTENSION, "lib", "settings.js");
+  const settingsSource = await fsp.readFile(settingsFile, "utf8");
+  assert.ok(settingsSource.includes("ws://127.0.0.1:10087/ws"), "settings.js default URL moved; update the e2e harness");
+  await fsp.writeFile(settingsFile, settingsSource.replace("ws://127.0.0.1:10087/ws", `ws://127.0.0.1:${PORT}/ws`));
   const profile = path.join(tmp, "profile");
   const home = path.join(tmp, "home");
   const daemonLog = fs.openSync(path.join(tmp, "daemon.log"), "a");
@@ -96,12 +123,21 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
     res.setHeader("content-type", "text/html; charset=utf-8");
     if (pathname === "/second.html") {
       res.end("<!doctype html><title>Second</title><h1>Second page</h1><p>network target</p>");
+    } else if (pathname === "/long.html") {
+      res.end(`<!doctype html><title>Long</title>${"<p>Lorem ipsum dolor sit amet. </p>".repeat(400)}<my-widget></my-widget><div id="shadow-out">none</div>
+        <script>customElements.define("my-widget", class extends HTMLElement { constructor() { super();
+          const root = this.attachShadow({ mode: "open" }); root.innerHTML = '<button>Shadow button</button>';
+          root.querySelector("button").onclick = () => { document.getElementById("shadow-out").textContent = "clicked"; }; } });</script>`);
     } else {
       res.end(`<!doctype html><title>Kai E2E</title>
         <h1>Kai WebBridge E2E</h1>
         <label for="name">Name</label><input id="name" placeholder="Your name">
         <button id="greet" onclick="document.getElementById('out').textContent='Hello '+document.getElementById('name').value">Greet</button>
         <div id="out">waiting</div>
+        <select id="size" aria-label="Size"><option value="s">Small</option><option value="m">Medium</option></select>
+        <div role="combobox" aria-label="Color" tabindex="0" id="color"
+          onclick="document.getElementById('menu').hidden=false">pick</div>
+        <ul id="menu" role="listbox" hidden><li role="option" onclick="document.getElementById('color').textContent='green'">Green</li></ul>
         <a id="link" href="/second.html">Second page</a>`);
     }
   });
@@ -170,17 +206,20 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
     group_title: "Kai E2E",
   });
   assert.ok(Number.isInteger(navigated.tabId));
-  assert.ok(Array.isArray(navigated.page?.interactive));
-  assert.ok(navigated.screenshot_path, "navigate should return a full-page screenshot path");
-  assert.ok(navigated.page.interactive.some((item) => item.role === "button" && /Greet/.test(item.name)));
-  assert.ok(navigated.page.interactive.some((item) => item.type === "text" && /Name/.test(item.name)));
+  assert.equal(typeof navigated.page?.elements, "string");
+  assert.equal(navigated.screenshot_path, undefined, "briefs do not take screenshots unless asked");
+  idOf(navigated.page.elements, 'button "Greet"');
+  idOf(navigated.page.elements, 'textbox "Name"');
 
   const found = await ok("find_tab", { url: "127.0.0.1" });
   assert.equal(found.tabId, navigated.tabId);
 
-  const inspected = await ok("inspect", {});
-  assert.ok(inspected.page.interactive.some((item) => item.role === "button" && /Greet/.test(item.name)));
-  assert.ok(inspected.screenshot_path);
+  const inspected = await ok("inspect", { screenshot: true });
+  idOf(inspected.page.elements, 'button "Greet"');
+  assert.ok(inspected.screenshot_path, "inspect with screenshot:true returns a screenshot");
+
+  const inspectedJson = await ok("inspect", { format: "json" });
+  assert.ok(inspectedJson.page.interactive.some((item) => item.role === "button" && item.name === "Greet"));
 
   const browserTabs = await ok("list_browser_tabs", {});
   assert.ok(browserTabs.tabs.some((tab) => tab.tabId === navigated.tabId));
@@ -207,15 +246,30 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
   assert.equal(attached.borrowed, true);
   await ok("close_session", {}, "attach");
 
-  const pageButtons = inspected.page.interactive;
-  const nameField = pageButtons.find((item) => item.type === "text" && /Name/.test(item.name));
-  const greetButton = pageButtons.find((item) => item.role === "button" && /Greet/.test(item.name));
-  const batch = await ok("batch", { commands: `!${nameField.id}:t:"Kai",${greetButton.id}:c!` });
+  const fresh = await ok("inspect", {});
+  const nameField = idOf(fresh.page.elements, 'textbox "Name"');
+  const greetButton = idOf(fresh.page.elements, 'button "Greet"');
+  const batch = await ok("batch", { commands: `!${nameField}:t:"Kai",${greetButton}:c!` });
   assert.equal(batch.success, true);
   assert.equal(batch.executed.length, 2);
-  assert.ok(batch.screenshot_path);
+  assert.equal(typeof batch.page?.elements, "string");
   const batchOut = await ok("evaluate", { code: "document.getElementById('out').textContent" });
   assert.equal(batchOut.value, "Hello Kai");
+
+  const sizeField = idOf(fresh.page.elements, 'combobox "Size"');
+  const selected = await ok("select", { target: `@${sizeField}`, value: "medium" });
+  assert.deepEqual([selected.mode, selected.value], ["select", "m"], "native select matches option text, any case");
+  const custom = await ok("select", { target: "#color", value: "Green" });
+  assert.equal(custom.mode, "aria");
+  const colorOut = await ok("evaluate", { code: "document.getElementById('color').textContent" });
+  assert.equal(colorOut.value, "green");
+
+  await ok("fill", { target: `@${nameField}`, value: "Ada" });
+  await ok("click", { target: `@${greetButton}` });
+  const idOut = await ok("evaluate", { code: "document.getElementById('out').textContent" });
+  assert.equal(idOut.value, "Hello Ada");
+  const region = await ok("read_page", { target: "#out" });
+  assert.equal(region.text, "Hello Ada", "read_page can read one element");
 
   const snapshot = await ok("snapshot", { format: "aria" });
   assert.match(snapshot.tree_text, /button "Greet"/);
@@ -237,6 +291,7 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
   const ceText = await ok("evaluate", { code: "document.getElementById('ce').textContent" });
   assert.equal(ceText.value, "rich text");
 
+  // The session's tab is in the background; the capture must not hang.
   const shot = await ok("screenshot", { format: "jpeg", quality: 60 });
   assert.ok(fs.statSync(shot.path).size > 1000);
   assert.match(shot.path, /kai-webbridge-screenshots/);
@@ -250,11 +305,39 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
 
   const jsonTree = await ok("snapshot", { format: "json" });
   assert.ok(Array.isArray(jsonTree.tree) && jsonTree.tree.length > 0);
+  assert.ok(jsonTree.tree.some((node) => node.role === "button" && node.name === "Greet" && node.ref === `@${buttonRef}`));
+  const again = await ok("snapshot", {});
+  assert.match(again.tree_text, new RegExp(`button "Greet" \\[ref=${buttonRef}\\]`), "refs are stable across snapshots");
+  const scoped = await ok("snapshot", { ref: `@${buttonRef}` });
+  assert.equal(scoped.tree_text, `- button "Greet" [ref=${buttonRef}]`);
+  const badRef = await command("click", { target: "@e999" });
+  assert.match(badRef.error.message, /unknown ref e999/);
 
   const pdf = await ok("save_as_pdf", { paper_format: "a4" });
   const pdfBytes = await fsp.readFile(pdf.path);
   assert.equal(pdfBytes.subarray(0, 4).toString(), "%PDF");
 
+  const linkId = idOf((await ok("inspect", {})).page.elements, 'link "Second page"');
+  const followed = await ok("click", { target: `@${linkId}` });
+  assert.equal(followed.navigated, true, "a click that navigates reports it");
+  assert.match(followed.url, /second\.html$/);
+  const stale = await command("click", { target: `@${greetButton}` });
+  assert.equal(stale.ok, false);
+  assert.match(stale.error.message, /inspect/);
+
+  const long = await ok("navigate", { url: `http://127.0.0.1:${pagePort}/long.html` });
+  const shadowButton = idOf(long.page.elements, 'button "Shadow button"');
+  await ok("click", { target: `@${shadowButton}` });
+  const shadowOut = await ok("evaluate", { code: "document.getElementById('shadow-out').textContent" });
+  assert.equal(shadowOut.value, "clicked");
+  const firstPage = await ok("read_page", { max_chars: 1000 });
+  assert.equal(firstPage.truncated, true);
+  assert.equal(firstPage.next_offset, 1000);
+  const secondPage = await ok("read_page", { max_chars: 1000, offset: firstPage.next_offset });
+  assert.equal(secondPage.offset, 1000);
+  assert.ok(secondPage.text.length > 0);
+
+  await ok("navigate", { url: `http://127.0.0.1:${pagePort}/` });
   await ok("network", { cmd: "start" });
   await ok("navigate", { url: `http://127.0.0.1:${pagePort}/second.html` });
   const list = await ok("network", { cmd: "list", filter: "second" });

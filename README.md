@@ -55,7 +55,7 @@ Release tarballs are also attached to every GitHub release for offline installs.
 3. Starts the daemon on `127.0.0.1:10087`.
 4. Prints the extension folder to load.
 
-Flags: `--no-start` (configure only), `--no-skill` (skip agent runtimes), `--port`, `--token`, `--home`.
+Flags: `--no-start` (configure only), `--no-skill` (skip agent runtimes), `--port`, `--token`, `--home`. `setup` saves `--port`, `--token`, `--host`, `--output-dir`, and `--log-level` to `config.json`, so later `start` and `restart` runs keep them.
 
 ### Load the extension (one manual step)
 
@@ -82,6 +82,24 @@ To update, run setup again (`npx -y kai-webbridge@latest setup`, or `npm install
 
 ## Try it
 
+`setup` installs a small dependency-free helper next to the skill. It finds the daemon's port and token itself and prints compact, agent-friendly text:
+
+```bash
+KWB="node $HOME/.kai-webbridge/skills/kai-webbridge/kwb.mjs"
+$KWB navigate https://example.com newTab=true group_title="Example" -s demo
+# {"url":"https://example.com/","title":"Example Domain","tabId":812}
+# page: 1 of 1 interactive elements
+# @1 link "Learn more"
+$KWB click @1 -s demo
+# {"tag":"a","text":"Learn more","navigated":true,"url":"https://www.iana.org/…","title":"…"}
+$KWB read_page -s demo
+$KWB screenshot format=jpeg quality=70 -s demo
+# {"format":"jpeg","path":"/tmp/kai-webbridge-screenshots/…jpg","sizeBytes":…}
+$KWB close_session -s demo
+```
+
+The same calls over plain HTTP:
+
 ```bash
 curl -s -X POST http://127.0.0.1:10087/command \
   -H 'Content-Type: application/json' \
@@ -89,24 +107,7 @@ curl -s -X POST http://127.0.0.1:10087/command \
 
 curl -s -X POST http://127.0.0.1:10087/command \
   -H 'Content-Type: application/json' \
-  -d '{"action":"snapshot","args":{"format":"aria"},"session":"demo"}'
-```
-
-The snapshot returns lines like `- link "More information..." [ref=e4]`. Use `@e4` as the target:
-
-```bash
-curl -s -X POST http://127.0.0.1:10087/command \
-  -H 'Content-Type: application/json' \
-  -d '{"action":"click","args":{"selector":"@e4"},"session":"demo"}'
-
-curl -s -X POST http://127.0.0.1:10087/command \
-  -H 'Content-Type: application/json' \
-  -d '{"action":"screenshot","args":{"format":"jpeg","quality":70},"session":"demo"}'
-# → {"ok":true,"data":{"path":"/tmp/kai-webbridge-screenshots/...jpg", ...}}
-
-curl -s -X POST http://127.0.0.1:10087/command \
-  -H 'Content-Type: application/json' \
-  -d '{"action":"close_session","args":{},"session":"demo"}'
+  -d '{"action":"click","args":{"target":"@1"},"session":"demo"}'
 ```
 
 ## Tools
@@ -143,31 +144,36 @@ Or inspect all open pages with `list_browser_tabs`, then `attach_tab` a `tabId`.
 
 ## Page briefs and batch actions
 
-When a page is opened, attached, or resumed, the response includes a numbered map of
-interactive elements and a full-page screenshot:
+When a page is opened, attached, or resumed, the response includes a **page brief**: the
+visible interactive elements, numbered, one per line. Elements inside open shadow roots
+are included; in-view elements come first.
 
 ```json
 {
   "page": {
-    "counts": {"buttons": 10, "text_fields": 4, "links": 3},
-    "interactive": [
-      {"id": 1, "role": "button", "name": "Search", "target": "[data-kai-wb=\"1\"]"},
-      {"id": 2, "type": "text", "name": "Query", "target": "[data-kai-wb=\"2\"]"}
-    ]
-  },
-  "screenshot_path": "/tmp/kai-webbridge-screenshots/screenshot_…png"
+    "total": 4,
+    "shown": 4,
+    "elements": "@1 link \"Home\"\n@2 textbox:email \"Email\" required\n@3 textbox:password \"Password\"\n@4 button \"Sign in\""
+  }
 }
 ```
+
+Any element tool takes `@N` as its `target`. Numbers stay valid until the page navigates
+or the next `inspect`; a stale number fails with a clear error and never hits a different
+element. `inspect` with `filter:"words"` finds elements beyond the first 160 without
+renumbering. Briefs take no screenshot unless you pass `screenshot:true`.
 
 Fill and click several elements in one call:
 
 ```json
-{"action":"batch","args":{"commands":"!2:t:\"Kai WebBridge\",1:c!"},"session":"research"}
+{"action":"batch","args":{"commands":"2:t:\"ada@example.com\",3:t:\"secret\",4:c"},"session":"research"}
 ```
 
 `batch` supports `c`/click, `t`/type, `s`/select, `k`/key, `h`/hover, `u`/upload,
-`x`/check, `o`/uncheck, with numeric aliases `1`–`8`. `id:"text"` means fill.
-`inspect` re-scrapes without acting. IDs reset after navigation or reload.
+`x`/check, `o`/uncheck. After each step it waits for the requests and DOM updates the step
+caused, so the brief it returns shows the result (search results, a city list filled in after
+a country was picked). It stops at the first failure or when the page navigates. Full syntax:
+[docs/protocol.md](docs/protocol.md).
 
 ## Configuration
 
@@ -181,9 +187,13 @@ Fill and click several elements in one call:
   "commandTimeoutMs": 120000,
   "extensionWaitMs": 29000,
   "outputDir": "/tmp",
+  "outputRetentionHours": 24,
   "logLevel": "info"
 }
 ```
+
+Screenshots the daemon names itself are deleted after `outputRetentionHours` (0 keeps
+them). Files saved to a `path` you choose, and PDFs, are never deleted.
 
 CLI flags override the file: `--host`, `--port`, `--token`, `--output-dir`, `--log-level`, `--home`.
 
@@ -191,14 +201,14 @@ If `token` is set, commands must send `Authorization: Bearer <token>` and the ex
 
 ## Security, in one paragraph
 
-The extension can read and control every tab (it needs the `debugger` permission). The daemon accepts only local connections, ignores any `/command` request that carries an `Origin` header (so web pages cannot drive it), and optionally requires a bearer token. It has no telemetry. Treat the agent exactly as you would treat a person at your keyboard. Details: [docs/security.md](docs/security.md) · [privacy policy](PRIVACY.md).
+The extension can read and control every tab (it needs the `debugger` permission). The daemon accepts only local connections, ignores any `/command` request that carries an `Origin` header (so web pages cannot drive it), and optionally requires a bearer token. It has no telemetry. Treat the agent exactly as you would treat a person at your keyboard. Details: [SECURITY.md](SECURITY.md) · [privacy policy](PRIVACY.md).
 
 ## Development
 
 ```bash
 npm install
-npm test          # unit tests: protocol, sessions, outputs, daemon HTTP/WS
-npm run test:e2e  # real Chrome + extension + daemon round trip
+npm test          # unit tests
+npm run test:e2e  # real Chrome + extension + daemon round trip, on a private port
 ```
 
 The e2e test needs [Chrome for Testing](https://developer.chrome.com/blog/chrome-for-testing/) because Google Chrome 137+ ignores `--load-extension`:
@@ -208,7 +218,7 @@ npm run fetch-chrome
 npm run test:e2e
 ```
 
-The suite runs headless and covers navigation, snapshot refs, fill, click, contenteditable, screenshots, PDF, network capture, upload, dialogs, tab grouping, and session close. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request.
+See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request.
 
 ## Project layout
 
@@ -219,15 +229,16 @@ extension/      Manifest V3 extension (no build step)
 skill/          agent skill installed by `setup` / `install-skill`
 test/unit/      fast tests without a browser
 test/e2e/       headless Chrome integration test
-docs/           architecture, protocol, security
+docs/           protocol reference
 .github/        CI workflow
 ```
 
-More: [architecture](docs/architecture.md) · [protocol](docs/protocol.md) · [security](docs/security.md).
+More: [protocol](docs/protocol.md) · [security](SECURITY.md).
 
 ## Limitations
 
-- Top frame only: `snapshot`/`click`/`fill`/`evaluate` do not traverse cross-origin iframes (use `cdp` or navigate the frame URL).
+- Top frame only: briefs, `snapshot`, `click`, `fill`, and `evaluate` do not reach into iframes (use `cdp` or navigate the frame URL). Open shadow roots are covered; closed ones are not.
+- Briefs and snapshots compute roles and names in the page with a practical subset of the ARIA rules; for exact accessibility-tree data use `cdp` with `Accessibility.getFullAXTree`.
 - `click`/`fill` dispatch DOM-level events, so pages that strictly require `isTrusted` may ignore them; `mouse_click` and `cdp` use real CDP input for those cases.
 - One browser per daemon. A second extension connection is refused with WebSocket close code `4409`.
 - No multi-agent isolation: sessions are names, not security boundaries.

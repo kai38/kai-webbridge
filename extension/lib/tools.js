@@ -1,7 +1,8 @@
 import { chooseBestTab, hostsMatch, isBorrowableUrl } from "./browser-tabs.js";
+import * as activity from "./activity.js";
 import * as cdp from "./cdp.js";
 import { network } from "./network.js";
-import { capture, getBriefRef, interactiveBrief } from "./snapshot.js";
+import { capture, interactiveBrief } from "./snapshot.js";
 import * as sessionTabs from "./tabs.js";
 import { clamp, sleep, truncate } from "./util.js";
 
@@ -34,7 +35,7 @@ async function withActiveTab(tabId, fn) {
   const [previous] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
   if (target && !target.active) {
     await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
-    await sleep(120);
+    await waitUntilVisible(tabId);
   }
   try {
     return await fn();
@@ -45,9 +46,35 @@ async function withActiveTab(tabId, fn) {
   }
 }
 
+/** After activating a tab, wait (briefly) until its page reports it is visible. */
+async function waitUntilVisible(tabId, timeoutMs = 500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await cdp
+      .evaluateIsolated(tabId, "document.visibilityState", { timeoutMs: 1000 })
+      .catch(() => null);
+    if (!state || state.value === "visible") return;
+    await sleep(10);
+  }
+}
+
+async function captureViewport(tabId) {
+  return withActiveTab(tabId, async () => {
+    const shot = await cdp.send(
+      tabId,
+      "Page.captureScreenshot",
+      { format: "jpeg", quality: 70, fromSurface: true },
+      { timeoutMs: 10000 },
+    );
+    if (!shot?.data) throw new Error("no image data");
+    return { format: "jpeg", mimeType: "image/jpeg", data: shot.data, full_page: false };
+  });
+}
+
 async function captureFullPage(tabId) {
   return withActiveTab(tabId, async () => {
-    const base = { format: "png", fromSurface: true };
+    // optimizeForSpeed: faster PNG encoding for slightly larger files.
+    const base = { format: "png", fromSurface: true, optimizeForSpeed: true };
     try {
     const metrics = await cdp.send(tabId, "Page.getLayoutMetrics", {}, { timeoutMs: 8000 });
     const size = metrics?.cssContentSize ?? metrics?.contentSize;
@@ -74,17 +101,26 @@ async function captureFullPage(tabId) {
   });
 }
 
-async function pageBrief(tab, args = {}) {
-  const page = await interactiveBrief(tab.id, {
-    limit: args.brief_limit ?? 160,
-    maxValue: args.brief_max_value ?? 160,
+/**
+ * Numbered list of the page's interactive elements. Screenshots are opt-in:
+ * capturing a background tab means bringing it to the front, which the user
+ * sees, and the image is rarely needed to act on the page.
+ */
+async function pageBrief(tab, args = {}, { inspect = false } = {}) {
+  const brief = await interactiveBrief(tab.id, {
+    limit: args.brief_limit ?? (inspect ? args.limit : undefined) ?? 160,
+    filter: args.brief_filter ?? (inspect ? args.filter : undefined) ?? "",
+    format: args.brief_format ?? (inspect ? args.format : undefined) ?? "text",
   });
-  if (args.screenshot === false || args.brief_screenshot === false) return { page };
+  const result = inspect ? { url: brief.url, title: brief.title, page: brief.page } : { page: brief.page };
+  const wantShot = args.screenshot ?? args.brief_screenshot;
+  if (wantShot !== true && wantShot !== "full") return result;
   try {
-    return { page, screenshot: await captureFullPage(tab.id) };
+    result.screenshot = wantShot === "full" ? await captureFullPage(tab.id) : await captureViewport(tab.id);
   } catch (error) {
-    return { page, brief_warning: `screenshot failed: ${String(error?.message ?? error)}` };
+    result.brief_warning = `screenshot failed: ${String(error?.message ?? error)}`;
   }
+  return result;
 }
 
 async function withBrief(result, tab, args = {}) {
@@ -98,8 +134,53 @@ async function withBrief(result, tab, args = {}) {
 
 async function inspectPage(args) {
   const tab = await resolveTab(args);
-  return { success: true, ...(await pageBrief(tab, args)) };
+  return { success: true, ...(await pageBrief(tab, args, { inspect: true })) };
 }
+
+/**
+ * Report a navigation the action started. Waits briefly for one to begin and,
+ * if it did, for the new page to load, so the next call sees the new page.
+ */
+async function withNavigation(tabId, before, result, args) {
+  if (args._settle === false) return result;
+  const navigation = await cdp.settle(tabId, before);
+  if (!navigation.navigated) return result;
+  const latest = await chrome.tabs.get(tabId).catch(() => null);
+  return {
+    ...result,
+    navigated: true,
+    url: latest?.url ?? "",
+    title: latest?.title ?? "",
+    ...(navigation.timed_out ? { timed_out: true } : {}),
+    ...(navigation.loading ? { loading: true } : {}),
+  };
+}
+
+function navSeqOf(tabId) {
+  return cdp.getState(tabId)?.navSeq ?? 0;
+}
+
+/** Navigation counters before an action; pass to withNavigation / cdp.settle. */
+function navMarkOf(tabId) {
+  return cdp.navMark(tabId);
+}
+
+// Finds a visible ARIA option by its text and clicks it. Runs in the isolated world.
+const PICK_ARIA_OPTION = `(value) => {
+  const norm = (text) => String(text || "").replace(/\\s+/g, " ").trim();
+  const wanted = norm(value);
+  const visible = (item) => {
+    const rect = item.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const items = [...document.querySelectorAll("[role=option],[role=menuitem],[role=menuitemradio],[role=treeitem]")].filter(visible);
+  const label = (item) => norm(item.getAttribute("aria-label") || item.textContent);
+  const option = items.find((item) => label(item) === wanted) || items.find((item) => label(item).toLowerCase() === wanted.toLowerCase());
+  if (!option) return false;
+  option.scrollIntoView({ block: "nearest" });
+  option.click();
+  return true;
+}`;
 
 async function selectOption(args) {
   const target = args.target ?? args.selector;
@@ -107,15 +188,21 @@ async function selectOption(args) {
   if (!target) throw new Error("select: target is required");
   const tab = await resolveTab(args);
   const objectId = await cdp.resolveTarget(tab.id, target, "select");
-  return cdp.callOnElement(
+  const result = await cdp.callOnElement(
     tab.id,
     objectId,
     `const value = args[0];
      const el = this;
      el.focus();
      if (el instanceof HTMLSelectElement) {
-       const option = [...el.options].find((item) => item.value === value || item.label === value || item.textContent.trim() === value);
-       if (!option) throw new Error('select: option not found: ' + value);
+       const norm = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+       const options = [...el.options];
+       const option = options.find((item) => item.value === value || norm(item.label) === norm(value) || norm(item.textContent) === norm(value))
+         || options.find((item) => norm(item.textContent).toLowerCase() === norm(value).toLowerCase());
+       if (!option) {
+         const known = options.slice(0, 15).map((item) => JSON.stringify(norm(item.textContent))).join(', ');
+         throw new Error('select: option not found: ' + JSON.stringify(value) + (known ? '. Options: ' + known : ''));
+       }
        const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
        descriptor.set.call(el, option.value);
        el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -123,17 +210,19 @@ async function selectOption(args) {
        return { success: true, mode: 'select', value: el.value };
      }
      el.click();
-     await new Promise((resolve) => setTimeout(resolve, 150));
-     const candidates = [...document.querySelectorAll('[role=option],[role=menuitem],[role=menuitemradio],[role=treeitem]')].filter((item) => {
-       const rect = item.getBoundingClientRect();
-       return rect.width > 0 && rect.height > 0;
-     });
-     const option = candidates.find((item) => (item.getAttribute('aria-label') || item.textContent || '').trim() === value);
-     if (!option) throw new Error('select: option not found: ' + value);
-     option.click();
-     return { success: true, mode: 'aria', value };`,
+     return { opened: true };`,
     [value],
   );
+  if (!result?.opened) return result;
+  // A custom dropdown renders its options after the click. Poll from here:
+  // page timers are throttled to once a second in background tabs.
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    const picked = await cdp.evaluateIsolated(tab.id, `(${PICK_ARIA_OPTION})(${JSON.stringify(value)})`, { timeoutMs: 5000 });
+    if (picked?.value === true) return { success: true, mode: "aria", value };
+    if (Date.now() > deadline) throw new Error(`select: option not found: ${JSON.stringify(value)}`);
+    await sleep(50);
+  }
 }
 
 async function setChecked(args) {
@@ -162,10 +251,12 @@ async function setChecked(args) {
 async function pressKey(args) {
   const key = typeof args.key === "string" && args.key ? args.key : "Enter";
   const tab = await resolveTab(args);
-  if (args.target) {
-    const objectId = await cdp.resolveTarget(tab.id, args.target, "press_key");
+  const target = args.target ?? args.selector;
+  if (target) {
+    const objectId = await cdp.resolveTarget(tab.id, target, "press_key");
     await cdp.callOnElement(tab.id, objectId, "this.focus(); return true;");
   }
+  const navBefore = navMarkOf(tab.id);
   if (key.length === 1) {
     await cdp.send(tab.id, "Input.insertText", { text: key });
     return { success: true, key, mode: "text" };
@@ -176,7 +267,7 @@ async function pressKey(args) {
   const params = { key: key === "Space" ? " " : key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code };
   await cdp.send(tab.id, "Input.dispatchKeyEvent", { type: "keyDown", ...params });
   await cdp.send(tab.id, "Input.dispatchKeyEvent", { type: "keyUp", ...params });
-  return { success: true, key };
+  return withNavigation(tab.id, navBefore, { success: true, key }, args);
 }
 
 async function hoverElement(args) {
@@ -193,7 +284,8 @@ async function hoverElement(args) {
   return { success: true, x, y };
 }
 
-async function waitForLoad(tabId, timeoutMs = 30000) {
+/** Fallback for tabs without a debugger session (Chrome-protected pages). */
+async function waitForTabComplete(tabId, timeoutMs = 30000) {
   const start = Date.now();
   let sawLoading = false;
   while (Date.now() - start < timeoutMs) {
@@ -204,6 +296,59 @@ async function waitForLoad(tabId, timeoutMs = 30000) {
     await sleep(100);
   }
   return false;
+}
+
+const WAIT_UNTIL = new Set(["load", "domcontentloaded", "commit"]);
+
+/** A main-frame load started on this tab after `navSeq`. */
+function loadStarted(tabId, navSeq, timeoutMs) {
+  const state = cdp.getState(tabId);
+  if (state && state.navSeq !== navSeq) return Promise.resolve({ started: true });
+  const waiting = cdp.waitForEvent(
+    tabId,
+    () => (cdp.getState(tabId)?.navSeq ?? navSeq) !== navSeq,
+    timeoutMs,
+  );
+  return waiting.then((outcome) => ({ started: Boolean(outcome.event), detached: outcome.detached }));
+}
+
+/**
+ * Navigate an attached tab and wait for the new page. Resolves
+ * { loaded, loading? } | { timedOut } (see cdp.waitForLoad).
+ */
+async function navigateAndWait(tabId, url, waitUntil, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  const navBefore = navSeqOf(tabId);
+  const result = await cdp.send(tabId, "Page.navigate", { url }, { timeoutMs });
+  if (result?.errorText) throw new Error(`navigate: ${result.errorText}`);
+  // No loaderId: a same-document navigation (only the fragment changed).
+  if (waitUntil === "commit" || !result?.loaderId) return { loaded: true };
+  const started = await loadStarted(tabId, navBefore, Math.min(5000, deadline - Date.now()));
+  if (started.detached) return (await waitForTabComplete(tabId, deadline - Date.now())) ? { loaded: true } : { timedOut: true };
+  if (!started.started) return { loaded: true };
+  const outcome = await cdp.waitForLoad(tabId, { until: waitUntil, timeoutMs: deadline - Date.now() });
+  if (outcome.detached) return (await waitForTabComplete(tabId, deadline - Date.now())) ? { loaded: true } : { timedOut: true };
+  return outcome;
+}
+
+/** Wait for a tab created with a URL; it may have loaded before the debugger attached. */
+async function waitForNewTab(tabId, waitUntil, timeoutMs) {
+  if (waitUntil === "commit") return { loaded: true };
+  const state = cdp.getState(tabId);
+  const navBefore = state?.navSeq ?? 0;
+  const probe = await cdp
+    .evaluate(tabId, "[document.readyState, location.href]", { timeoutMs: 5000 })
+    .catch(() => null);
+  const [readyState, href] = Array.isArray(probe?.value) ? probe.value : [];
+  // Events from before the attach were missed; take the milestones from the
+  // document itself, unless a load event already arrived since.
+  if (state && state.navSeq === navBefore && href && href !== "about:blank") {
+    if (readyState === "complete") return { loaded: true };
+    if (readyState === "interactive") state.domReady = true;
+  }
+  const outcome = await cdp.waitForLoad(tabId, { until: waitUntil, timeoutMs });
+  if (outcome.detached) return (await waitForTabComplete(tabId, timeoutMs)) ? { loaded: true } : { timedOut: true };
+  return outcome;
 }
 
 async function navigate(args) {
@@ -218,6 +363,8 @@ async function navigate(args) {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("navigate: only http:// and https:// URLs are supported");
   }
+  const waitUntil = WAIT_UNTIL.has(args.wait_until) ? args.wait_until : "load";
+  const timeoutMs = clamp(args.timeout_ms ?? 30000, 1000, 120000);
   const session = sessionOf(args);
   let tab = null;
   if (!args.newTab && Number.isInteger(args._tabId)) {
@@ -229,43 +376,72 @@ async function navigate(args) {
   }
   let created = false;
   if (!tab) {
-    tab = await chrome.tabs.create({ url: parsed.href, active: false });
+    tab = await chrome.tabs.create({ url: parsed.href, active: args.active === true });
     created = true;
-  }
-  if (args.active === true) {
+  } else if (args.active === true) {
     await chrome.tabs.update(tab.id, { active: true }).catch(() => undefined);
   }
-  await sleep(200);
+
+  // Grouping only touches the tab strip, so do it while the page loads.
+  const grouping = sessionTabs.ensureGroup(tab.id, session, args.group_title).then(
+    () => null,
+    (error) => error,
+  );
 
   // Chrome refuses debugger access to its own gallery pages. Opening and
   // grouping them still works through the tabs API, so do not fail the
   // navigation just because the page cannot be inspected.
   let debuggerAttached = true;
+  let loaded;
   try {
     await cdp.ensureAttached(tab.id);
   } catch (error) {
-    if (!/cannot be scripted|extensions gallery/i.test(String(error?.message ?? error))) throw error;
+    if (!/cannot be scripted|extensions gallery/i.test(String(error?.message ?? error))) {
+      await grouping;
+      throw error;
+    }
     debuggerAttached = false;
   }
-  if (debuggerAttached && !created) {
-    const result = await cdp.send(tab.id, "Page.navigate", { url: parsed.href });
-    if (result?.errorText) throw new Error(`navigate: ${result.errorText}`);
+  if (!debuggerAttached) {
+    loaded = (await waitForTabComplete(tab.id, timeoutMs)) ? { loaded: true } : { timedOut: true };
+  } else if (created) {
+    loaded = await waitForNewTab(tab.id, waitUntil, timeoutMs);
+  } else {
+    loaded = await navigateAndWait(tab.id, parsed.href, waitUntil, timeoutMs);
   }
-  await sessionTabs.ensureGroup(tab.id, session, args.group_title);
-  const loaded = await waitForLoad(tab.id, clamp(args.timeout_ms ?? 30000, 1000, 120000));
+  const groupError = await grouping;
+  if (groupError) throw groupError;
+
   const latest = await chrome.tabs.get(tab.id).catch(() => tab);
   return withBrief(
     {
       success: true,
-      url: latest.url ?? parsed.href,
+      url: latest.url || latest.pendingUrl || parsed.href,
       title: latest.title ?? "",
       tabId: tab.id,
       ...(debuggerAttached ? {} : { debugger_attached: false }),
-      ...(loaded ? {} : { timed_out: true }),
+      ...(loaded.timedOut ? { timed_out: true } : {}),
+      ...(loaded.loading ? { loading: true } : {}),
     },
     latest,
-    args,
+    debuggerAttached ? args : { ...args, brief: false },
   );
+}
+
+/**
+ * A borrowed tab is only usable once the debugger is attached. Attach before
+ * reporting success so a protected page fails here, not on the next command.
+ */
+async function attachOrThrow(tab, label) {
+  try {
+    await cdp.ensureAttached(tab.id);
+  } catch (error) {
+    const message = String(error?.message ?? error).replace(/\.+$/, "");
+    const hint = /cannot be scripted|extensions gallery|cannot access/i.test(message)
+      ? " Chrome does not let extensions control this page."
+      : "";
+    throw new Error(`${label}: ${message}.${hint}`);
+  }
 }
 
 function tabResult(tab, borrowed) {
@@ -286,6 +462,7 @@ async function findTab(args) {
     if (!isBorrowableUrl(tab.url)) {
       throw new Error("find_tab: the active tab is not an http:// or https:// page. Switch to a web page or use list_browser_tabs.");
     }
+    await attachOrThrow(tab, "find_tab");
     return withBrief(tabResult(tab, true), tab, args);
   }
   if (args.tabId !== undefined && args.tabId !== null && !Number.isInteger(args.tabId)) {
@@ -301,6 +478,7 @@ async function findTab(args) {
         `find_tab: tab ${args.tabId} is not an http:// or https:// page. Call list_browser_tabs to pick a web tab.`,
       );
     }
+    await attachOrThrow(tab, "find_tab");
     return withBrief(tabResult(tab, true), tab, args);
   }
   const wantedRaw = typeof args.url === "string" ? args.url.trim() : "";
@@ -321,7 +499,10 @@ async function findTab(args) {
       activeTabId: active?.id ?? null,
       preferActive: true,
     });
-    if (best) return withBrief(tabResult(best, true), best, args);
+    if (best) {
+      await attachOrThrow(best, "find_tab");
+      return withBrief(tabResult(best, true), best, args);
+    }
     throw new Error(
       `find_tab: no tab matching "${wantedRaw}" in this session or among open browser tabs (borrow:true). ` +
         "Call list_browser_tabs to inspect open tabs, or navigate with newTab to open it.",
@@ -346,6 +527,7 @@ async function attachTab(args) {
       `attach_tab: tab ${args.tabId} is not an http:// or https:// page. Call list_browser_tabs to pick a web tab.`,
     );
   }
+  await attachOrThrow(tab, "attach_tab");
   return withBrief(tabResult(tab, true), tab, args);
 }
 
@@ -406,8 +588,12 @@ async function closeTab(args) {
 
 async function closeSession(args) {
   const session = sessionOf(args);
-  const closed = await sessionTabs.closeSessionTabs(session, args._ownedTabIds ?? []);
-  return { success: true, closed };
+  const result = await sessionTabs.closeSessionTabs(session, args._ownedTabIds ?? []);
+  return {
+    success: result.failed.length === 0,
+    closed: result.closed,
+    ...(result.failed.length > 0 ? { failed: result.failed } : {}),
+  };
 }
 
 async function snapshot(args) {
@@ -415,18 +601,41 @@ async function snapshot(args) {
   return capture(tab.id, args, tab);
 }
 
+// Text of the page, or of one element (`this`), with layout whitespace
+// collapsed. Runs in the isolated world.
+const READ_TEXT = `function (offset, limit) {
+  const root = this && this.nodeType === 1 ? this : document.body;
+  const raw = root ? root.innerText || root.textContent || "" : "";
+  const text = String(raw).replace(/[ \\t]+\\n/g, "\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+  return { url: location.href, title: document.title, total: text.length, text: text.slice(offset, offset + limit) };
+}`;
+
 async function readPage(args) {
   const tab = await resolveTab(args);
-  const result = await cdp.evaluate(
-    tab.id,
-    "({ url: location.href, title: document.title, text: document.body ? document.body.innerText : '' })",
-  );
-  const value = result?.value ?? {};
-  const limit = clamp(args.max_chars ?? 100000, 1000, 200000);
+  const limit = Math.floor(clamp(args.max_chars ?? 20000, 500, 200000));
+  const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+  const target = args.target ?? args.selector;
+  let value;
+  if (target) {
+    // One region only: a table, an article, a dialog (CSS, @eN, or @N).
+    const objectId = await cdp.resolveTarget(tab.id, target, "read_page");
+    value = await cdp.callOn(tab.id, objectId, READ_TEXT, [offset, limit], { timeoutMs: 30000 });
+  } else {
+    const result = await cdp.evaluateIsolated(tab.id, `(${READ_TEXT}).call(null, ${offset}, ${limit})`, {
+      timeoutMs: 30000,
+    });
+    value = result?.value;
+  }
+  value = value ?? {};
+  const total = Number(value.total) || 0;
+  const end = offset + String(value.text ?? "").length;
   return {
     url: String(value.url ?? tab.url ?? ""),
     title: String(value.title ?? tab.title ?? ""),
-    text: truncate(String(value.text ?? ""), limit),
+    text: String(value.text ?? ""),
+    total_chars: total,
+    ...(offset > 0 ? { offset } : {}),
+    ...(end < total ? { truncated: true, next_offset: end } : {}),
   };
 }
 
@@ -442,14 +651,15 @@ async function click(args) {
   const target = args.target ?? args.selector;
   const tab = await resolveTab(args);
   const objectId = await cdp.resolveTarget(tab.id, target, "click");
+  const navBefore = navMarkOf(tab.id);
   const result = await cdp.callOnElement(
     tab.id,
     objectId,
     `this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
      this.click();
-     return { success: true, tag: this.tagName, text: (this.textContent || '').slice(0, 100) };`,
+     return { success: true, tag: this.tagName.toLowerCase(), text: (this.innerText || this.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80) };`,
   );
-  return result ?? { success: true };
+  return withNavigation(tab.id, navBefore, result ?? { success: true }, args);
 }
 
 async function mouseClick(args) {
@@ -465,10 +675,11 @@ async function mouseClick(args) {
   );
   if (!rect || rect.w <= 0 || rect.h <= 0) throw new Error("mouse_click: element has no visible box");
   const point = { x: Math.round(rect.x), y: Math.round(rect.y), button: "left", clickCount: 1 };
+  const navBefore = navMarkOf(tab.id);
   await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
   await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mousePressed", ...point });
   await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mouseReleased", ...point });
-  return { success: true, tag: rect.tag, x: point.x, y: point.y };
+  return withNavigation(tab.id, navBefore, { success: true, tag: rect.tag.toLowerCase(), x: point.x, y: point.y }, args);
 }
 
 async function fill(args) {
@@ -530,9 +741,17 @@ async function cdpTool(args) {
 
 async function screenshot(args) {
   const tab = await resolveTab(args);
+  // A background tab does not paint, so capturing it waits for a frame that
+  // never comes. Bring it to the front for the capture, then switch back.
+  if (!tab.active) return withActiveTab(tab.id, () => captureTab(tab, args));
+  return captureTab(tab, args);
+}
+
+async function captureTab(tab, args) {
   const format = args.format === "jpeg" ? "jpeg" : "png";
   const params = { format };
   if (format === "jpeg") params.quality = clamp(args.quality ?? 80, 1, 100);
+  else params.optimizeForSpeed = true;
   if (args.full_page === true && !(args.target ?? args.selector)) {
     const metrics = await cdp.send(tab.id, "Page.getLayoutMetrics", {}, { timeoutMs: 8000 });
     const size = metrics?.cssContentSize ?? metrics?.contentSize;
@@ -604,38 +823,78 @@ async function dialog(args) {
   return cdp.handleDialog(tab.id, { action: args.action, promptText: args.prompt_text ?? args.promptText });
 }
 
+const TRANSIENT_RE =
+  /execution context was destroyed|cannot find context|inspected target navigated|not attached|cannot create an isolated world|main frame/i;
+
 async function wait(args) {
   const tab = await resolveTab(args);
-  let expression = null;
+  const checks = [];
   if (typeof args.text === "string") {
-    expression = `document.body && document.body.innerText.includes(${JSON.stringify(args.text)})`;
-  } else if (typeof args.text_gone === "string") {
-    expression = `!document.body || !document.body.innerText.includes(${JSON.stringify(args.text_gone)})`;
-  } else if (typeof args.selector === "string") {
-    expression = `!!document.querySelector(${JSON.stringify(args.selector)})`;
+    checks.push(`(document.body ? document.body.innerText : "").includes(${JSON.stringify(args.text)})`);
   }
-  if (!expression) throw new Error("wait: provide text, text_gone, or selector");
-  const timeoutMs = clamp(args.timeout_ms ?? 10000, 200, 60000);
+  if (typeof args.text_gone === "string") {
+    checks.push(`!(document.body ? document.body.innerText : "").includes(${JSON.stringify(args.text_gone)})`);
+  }
+  if (typeof args.selector === "string") {
+    const query = `document.querySelector(${JSON.stringify(args.selector)})`;
+    checks.push(
+      args.visible === true
+        ? `((el) => !!el && el.getClientRects().length > 0 && (!el.checkVisibility || el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })))(${query})`
+        : `!!${query}`,
+    );
+  }
+  if (typeof args.selector_gone === "string") {
+    checks.push(`!document.querySelector(${JSON.stringify(args.selector_gone)})`);
+  }
+  const urlPart = typeof args.url === "string" && args.url ? args.url : null;
+  if (checks.length === 0 && !urlPart) {
+    throw new Error("wait: provide text, text_gone, selector, selector_gone, or url");
+  }
+  const expression = checks.length ? checks.map((check) => `(${check})`).join(" && ") : "true";
+  const timeoutMs = clamp(args.timeout_ms ?? 10000, 200, 120000);
   const start = Date.now();
+  let lastError = null;
   while (Date.now() - start < timeoutMs) {
-    const result = await cdp.evaluate(tab.id, `Boolean(${expression})`);
-    if (result?.value === true) return { matched: true, elapsedMs: Date.now() - start };
-    await sleep(100);
+    let urlOk = true;
+    if (urlPart) {
+      const current = await chrome.tabs.get(tab.id).catch(() => null);
+      if (!current) throw new Error("wait: the tab was closed");
+      urlOk = String(current.url ?? "").includes(urlPart);
+    }
+    if (urlOk) {
+      try {
+        // The page may be navigating; treat a lost context as "not yet".
+        const result = await cdp.evaluateIsolated(tab.id, `Boolean(${expression})`, { timeoutMs: 5000 });
+        if (result?.value === true) return { matched: true, elapsedMs: Date.now() - start };
+        lastError = null;
+      } catch (error) {
+        if (!TRANSIENT_RE.test(String(error?.message ?? error))) throw error;
+        lastError = error;
+      }
+    }
+    await sleep(50);
   }
-  throw new Error(`wait: timed out after ${timeoutMs}ms`);
+  const reason = lastError ? ` (last error: ${String(lastError.message ?? lastError)})` : "";
+  throw new Error(`wait: timed out after ${timeoutMs}ms${reason}`);
 }
 
 async function scroll(args) {
   const tab = await resolveTab(args);
-  const direction = args.direction === "up" ? -1 : 1;
-  const amount = clamp(args.amount ?? 600, 1, 20000) * direction;
-  const result = await cdp.evaluate(
+  const target = args.target ?? args.selector;
+  if (target) {
+    const objectId = await cdp.resolveTarget(tab.id, target, "scroll");
+    await cdp.callOnElement(tab.id, objectId, "this.scrollIntoView({ block: 'center', behavior: 'instant' }); return true;");
+  } else {
+    const direction = args.direction === "up" ? -1 : 1;
+    const amount = clamp(args.amount ?? 600, 1, 20000) * direction;
+    await cdp.evaluateIsolated(tab.id, `window.scrollBy({ top: ${amount}, behavior: 'instant' }); true`);
+  }
+  const position = await cdp.evaluateIsolated(
     tab.id,
-    `window.scrollBy({ top: ${amount}, behavior: 'instant' }); ({ x: window.scrollX, y: window.scrollY })`,
+    "({ x: Math.round(scrollX), y: Math.round(scrollY), height: document.documentElement.scrollHeight, viewport: innerHeight })",
   );
-  return { success: true, ...(result?.value ?? {}) };
+  return { success: true, ...(position?.value ?? {}) };
 }
-
 
 const ACTION_ALIASES = new Map([
   ["1", "click"], ["c", "click"], ["click", "click"],
@@ -702,12 +961,13 @@ function parseBatchCommands(input) {
   if (Array.isArray(input)) {
     return input.map((item) => {
       if (typeof item === "string") return parseBatchSegment(item);
-      const action = ACTION_ALIASES.get(String(item.action ?? "").toLowerCase());
-      return {
-        ids: [Number(item.id ?? item.target)],
-        action: action ?? "click",
-        value: item.value === undefined ? "" : String(item.value),
-      };
+      const name = String(item?.action ?? "click").toLowerCase();
+      const action = ACTION_ALIASES.get(name);
+      // A typo must not turn into a click.
+      if (!action) throw new Error(`batch: unknown action "${name}"`);
+      const id = Number(String(item.id ?? item.target ?? "").replace(/^@/, ""));
+      if (!Number.isInteger(id) || id < 1) throw new Error(`batch: invalid id ${JSON.stringify(item.id ?? item.target)}`);
+      return { ids: [id], action, value: item.value === undefined ? "" : String(item.value) };
     });
   }
   if (typeof input !== "string" || !input.trim()) {
@@ -722,11 +982,11 @@ function parseBatchCommands(input) {
 function parseBatchSegment(segment) {
   const text = String(segment ?? "").trim();
   if (!text) return [];
-  const head = /^(\d+)(?:\s*-\s*(\d+))?\s*:\s*(.*)$/s.exec(text);
+  const head = /^@?(\d+)(?:\s*-\s*@?(\d+))?\s*:\s*(.*)$/s.exec(text);
   if (!head) {
-    const bare = /^(\d+)$/.exec(text);
+    const bare = /^@?(\d+)$/.exec(text);
     if (bare) return [{ ids: [Number(bare[1])], action: "click", value: "" }];
-    const quoted = /^(\d+)\s+(.+)$/s.exec(text);
+    const quoted = /^@?(\d+)\s+(.+)$/s.exec(text);
     if (quoted) return [{ ids: [Number(quoted[1])], action: "fill", value: unquote(quoted[2]) }];
     throw new Error(`batch: cannot parse "${text}"`);
   }
@@ -760,6 +1020,30 @@ function parseBatchSegment(segment) {
   return [{ ids, action, value }];
 }
 
+async function runBatchAction(command, tabId) {
+  const args = { target: `@${command.id}`, _tabId: tabId, _settle: false };
+  switch (command.action) {
+    case "click":
+      return click(args);
+    case "fill":
+      return fill({ ...args, value: command.value });
+    case "select":
+      return selectOption({ ...args, value: command.value });
+    case "press":
+      return pressKey({ ...args, key: command.value || "Enter" });
+    case "hover":
+      return hoverElement(args);
+    case "upload":
+      return upload({ ...args, files: [command.value] });
+    case "check":
+      return setChecked({ ...args, checked: true });
+    case "uncheck":
+      return setChecked({ ...args, checked: false });
+    default:
+      throw new Error(`unknown action ${command.action}`);
+  }
+}
+
 async function batchActions(args) {
   const tab = await resolveTab(args);
   const raw = args.commands ?? args.input ?? args.actions;
@@ -769,43 +1053,66 @@ async function batchActions(args) {
   if (parsed.length === 0) throw new Error("batch: no actions parsed");
   if (parsed.length > 100) throw new Error("batch: at most 100 actions per call");
 
-  // Rebuild the numbered list so ids always refer to the current page.
-  await interactiveBrief(tab.id, { limit: args.brief_limit ?? 160 });
-  const results = [];
-  for (const command of parsed) {
-    const target = getBriefRef(tab.id, command.id);
-    if (!target) {
-      results.push({ id: command.id, action: command.action, ok: false, error: "unknown or stale element id" });
-      break;
-    }
-    try {
-      let result;
-      if (command.action === "click") result = await click({ target, _tabId: tab.id });
-      else if (command.action === "fill") result = await fill({ target, value: command.value, _tabId: tab.id });
-      else if (command.action === "select") result = await selectOption({ target, value: command.value, _tabId: tab.id });
-      else if (command.action === "press") result = await pressKey({ target, key: command.value || "Enter", _tabId: tab.id });
-      else if (command.action === "hover") result = await hoverElement({ target, _tabId: tab.id });
-      else if (command.action === "upload") result = await upload({ target, files: [command.value], _tabId: tab.id });
-      else if (command.action === "check") result = await setChecked({ target, checked: true, _tabId: tab.id });
-      else if (command.action === "uncheck") result = await setChecked({ target, checked: false, _tabId: tab.id });
-      results.push({ id: command.id, action: command.action, ok: true, result });
-    } catch (error) {
-      results.push({ id: command.id, action: command.action, ok: false, error: String(error?.message ?? error) });
-      break;
-    }
-    await sleep(40);
+  // Act on the numbers the agent saw. Re-numbering here could silently point
+  // an id at a different element if the page changed since the last brief.
+  const state = await cdp.ensureAttached(tab.id);
+  if (!state.brief) {
+    throw new Error("batch: this tab has no current page brief. Call inspect to number the elements, then retry.");
   }
-  let brief = {};
+
+  const executed = [];
+  let navigation = { navigated: false };
+  // Watch the requests and DOM updates the actions cause: a later step may
+  // need what an earlier one loads (a country select filling the state list),
+  // and the returned brief should show the page after it reacted.
+  const watch = await activity.startWatch(tab.id);
   try {
-    brief = await pageBrief(tab, args);
-  } catch (error) {
-    brief = { brief_error: String(error?.message ?? error) };
+    for (let index = 0; index < parsed.length; index += 1) {
+      const command = parsed[index];
+      const navBefore = navMarkOf(tab.id);
+      try {
+        await runBatchAction(command, tab.id);
+        executed.push({ id: command.id, action: command.action, ok: true });
+      } catch (error) {
+        executed.push({ id: command.id, action: command.action, ok: false, error: String(error?.message ?? error) });
+        break;
+      }
+      const last = index === parsed.length - 1;
+      // Let the step request a navigation or start its fetches, then wait for those.
+      navigation = await cdp.settle(tab.id, navBefore, { quietMs: last ? 30 : 15 });
+      if (!navigation.navigated && watch.inflight.size > 0) {
+        await activity.waitForIdle(watch, { networkMs: 3000, domMs: last ? 1000 : 500 });
+        // A fetch can end in a redirect (a login form posting, then location=…).
+        navigation = await cdp.settle(tab.id, navBefore, { quietMs: 0 });
+      } else if (!navigation.navigated && last) {
+        await activity.waitForIdle(watch, { networkMs: 0, domMs: 1000 });
+      }
+      if (navigation.navigated) {
+        if (!last) {
+          // The remaining ids belong to the page that just went away.
+          executed.push({ skipped: parsed.length - index - 1, reason: "the page navigated; ids from the old page no longer apply" });
+        }
+        break;
+      }
+    }
+  } finally {
+    activity.stopWatch(watch);
   }
-  return {
-    success: results.every((item) => item.ok),
-    executed: results,
-    ...brief,
-  };
+
+  const latest = await chrome.tabs.get(tab.id).catch(() => tab);
+  return withBrief(
+    {
+      success: executed.every((item) => item.ok !== false && item.skipped === undefined),
+      executed,
+      url: latest.url ?? "",
+      title: latest.title ?? "",
+      ...(navigation.navigated ? { navigated: true } : {}),
+      ...(navigation.timed_out ? { timed_out: true } : {}),
+      ...(navigation.loading ? { loading: true } : {}),
+    },
+    latest,
+    args,
+  );
 }
 
 const tools = {
@@ -822,6 +1129,7 @@ const tools = {
   select: selectOption,
   press_key: pressKey,
   check: setChecked,
+  uncheck: (args) => setChecked({ ...args, checked: false }),
   hover: hoverElement,
   read_page: readPage,
   evaluate,

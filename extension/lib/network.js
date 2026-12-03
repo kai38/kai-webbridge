@@ -1,11 +1,32 @@
-import { addEventSink, send } from "./cdp.js";
+import { addEventSink, onAttach, send } from "./cdp.js";
 
 const buffers = new Map();
+// Oldest requests are dropped past this many, so a long capture cannot grow
+// the service worker's memory without bound.
+const MAX_CAPTURED = 2000;
+
+/** True while `network start` is capturing this tab (Network domain enabled). */
+export function isCapturing(tabId) {
+  return Boolean(buffers.get(tabId)?.active);
+}
+
+onAttach(async (tabId) => {
+  const buffer = buffers.get(tabId);
+  if (!buffer?.active) return;
+  await send(tabId, "Network.enable", {}, { timeoutMs: 15000 });
+});
+
+export function forgetNetwork(tabId) {
+  buffers.delete(tabId);
+}
 
 addEventSink(({ tabId, method, params }) => {
   const buffer = buffers.get(tabId);
   if (!buffer || !buffer.active) return;
   if (method === "Network.requestWillBeSent") {
+    if (!buffer.requests.has(params.requestId) && buffer.requests.size >= MAX_CAPTURED) {
+      buffer.requests.delete(buffer.requests.keys().next().value);
+    }
     buffer.requests.set(params.requestId, {
       requestId: params.requestId,
       url: params.request.url,
@@ -52,8 +73,17 @@ function summarize(entry) {
 export async function network(tabId, args = {}) {
   const cmd = args.cmd ?? "list";
   if (cmd === "start") {
+    // Clear the buffer first so the attach hook does not send Network.enable
+    // in addition to the explicit enable below.
+    const previous = buffers.get(tabId);
+    buffers.delete(tabId);
+    try {
+      await send(tabId, "Network.enable", {}, { timeoutMs: 15000 });
+    } catch (error) {
+      if (previous) buffers.set(tabId, previous);
+      throw error;
+    }
     buffers.set(tabId, { active: true, requests: new Map() });
-    await send(tabId, "Network.enable", {}, { timeoutMs: 15000 });
     return { success: true, cmd: "start" };
   }
   if (cmd === "stop") {

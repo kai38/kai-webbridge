@@ -75,3 +75,35 @@ test("nested page-brief screenshots become files and keep metadata", async () =>
   assert.equal(result.screenshot_path, result.screenshot.path);
   assert.equal(await fs.readFile(result.screenshot_path, "utf8"), "brief-png");
 });
+
+test("old screenshots the store named are pruned; other files are kept", async () => {
+  const dir = await tempDir();
+  const store = new OutputStore({ baseDir: dir, logger, retentionHours: 24 });
+  const shots = path.join(dir, "kai-webbridge-screenshots");
+  await fs.mkdir(shots, { recursive: true });
+  const old = path.join(shots, "screenshot_2026-01-01_00-00-00-000.png");
+  const fresh = path.join(shots, "screenshot_2026-12-01_00-00-00-000.jpg");
+  const foreign = path.join(shots, "keep-me.png");
+  for (const file of [old, fresh, foreign]) await fs.writeFile(file, "x");
+  const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  await fs.utimes(old, twoDaysAgo, twoDaysAgo);
+  await fs.utimes(foreign, twoDaysAgo, twoDaysAgo);
+
+  assert.equal(await store.prune(), 1);
+  await assert.rejects(fs.access(old));
+  await fs.access(fresh);
+  await fs.access(foreign);
+});
+
+test("retention 0 keeps every screenshot", async () => {
+  const dir = await tempDir();
+  const store = new OutputStore({ baseDir: dir, logger, retentionHours: 0 });
+  const shots = path.join(dir, "kai-webbridge-screenshots");
+  await fs.mkdir(shots, { recursive: true });
+  const old = path.join(shots, "screenshot_old.png");
+  await fs.writeFile(old, "x");
+  const longAgo = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000);
+  await fs.utimes(old, longAgo, longAgo);
+  assert.equal(await store.prune(), 0);
+  await fs.access(old);
+});

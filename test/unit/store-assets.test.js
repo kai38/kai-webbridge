@@ -43,3 +43,20 @@ test("side panel uses external scripts and styles only", () => {
 test("privacy policy is present for the store listing", () => {
   assert.ok(fs.existsSync(path.join(ROOT, "PRIVACY.md")));
 });
+
+test("skill, extension, and package versions match", async () => {
+  const pkg = JSON.parse(await fs.promises.readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  const manifest = JSON.parse(await fs.promises.readFile(new URL("../../extension/manifest.json", import.meta.url), "utf8"));
+  const skill = await fs.promises.readFile(new URL("../../skill/kai-webbridge/SKILL.md", import.meta.url), "utf8");
+  const skillVersion = /^\s*version:\s*"([^"]+)"/m.exec(skill)?.[1];
+  assert.equal(manifest.version, pkg.version);
+  assert.equal(skillVersion, pkg.version, "bump metadata.version in SKILL.md with the package");
+});
+
+test("the skill ships its helper and reference", async () => {
+  const skill = await fs.promises.readFile(new URL("../../skill/kai-webbridge/SKILL.md", import.meta.url), "utf8");
+  assert.match(skill, /kwb\.mjs/);
+  assert.match(skill, /\(reference\.md\)/);
+  await fs.promises.readFile(new URL("../../skill/kai-webbridge/kwb.mjs", import.meta.url), "utf8");
+  await fs.promises.readFile(new URL("../../skill/kai-webbridge/reference.md", import.meta.url), "utf8");
+});
