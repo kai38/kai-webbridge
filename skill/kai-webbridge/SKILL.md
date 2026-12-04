@@ -3,7 +3,7 @@ name: kai-webbridge
 description: |
   Drive the user's real Chrome — their tabs, cookies, and logins — through the local Kai WebBridge daemon: open pages, read them, click, type, fill forms, take screenshots, save PDFs, and inspect network traffic. Use it whenever the user asks to browse a website, open a URL, read or scrape a page, fill a form, or automate anything that needs a real or signed-in browser. For a public page whose text is all you need, a plain web fetch is cheaper.
 metadata:
-  version: "0.1.6"
+  version: "0.1.7"
 ---
 
 # Kai WebBridge
