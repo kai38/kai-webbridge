@@ -49,7 +49,7 @@
     "no-telemetry"
   ],
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.23.1"
   },
   "author": "Kai",
   "homepage": "https://github.com/kai38/kai-webbridge#readme",
