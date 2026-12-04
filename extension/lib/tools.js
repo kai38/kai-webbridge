@@ -265,7 +265,12 @@ async function pressKey(args) {
   const code = codes[key];
   if (!code) throw new Error(`press_key: unsupported key "${key}"`);
   const params = { key: key === "Space" ? " " : key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code };
-  await cdp.send(tab.id, "Input.dispatchKeyEvent", { type: "keyDown", ...params });
+  const down = { type: "keyDown", ...params };
+  // Without text Chrome dispatches the event but skips the default action,
+  // so Enter never submits a form and Space never activates a focused button.
+  if (key === "Enter") down.text = "\r";
+  else if (key === "Space") down.text = " ";
+  await cdp.send(tab.id, "Input.dispatchKeyEvent", down);
   await cdp.send(tab.id, "Input.dispatchKeyEvent", { type: "keyUp", ...params });
   return withNavigation(tab.id, navBefore, { success: true, key }, args);
 }

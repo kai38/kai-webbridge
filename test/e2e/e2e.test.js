@@ -123,6 +123,8 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
     res.setHeader("content-type", "text/html; charset=utf-8");
     if (pathname === "/second.html") {
       res.end("<!doctype html><title>Second</title><h1>Second page</h1><p>network target</p>");
+    } else if (pathname === "/form.html") {
+      res.end('<!doctype html><title>Form</title><form action="/second.html" method="get"><label for="q">Query</label><input id="q" name="q"><button id="go" type="submit">Go</button></form>');
     } else if (pathname === "/long.html") {
       res.end(`<!doctype html><title>Long</title>${"<p>Lorem ipsum dolor sit amet. </p>".repeat(400)}<my-widget></my-widget><div id="shadow-out">none</div>
         <script>customElements.define("my-widget", class extends HTMLElement { constructor() { super();
@@ -365,6 +367,13 @@ test("end-to-end: real Chrome, extension, snapshot, click, fill, screenshot, PDF
   assert.equal(blocked.ok, false);
   assert.match(blocked.error.message, /dialog/i);
   await ok("dialog", { action: "accept" });
+
+  await ok("navigate", { url: `http://127.0.0.1:${pagePort}/form.html` });
+  await ok("fill", { selector: "#q", value: "hello" });
+  const submitted = await ok("press_key", { target: "#q", key: "Enter" });
+  assert.equal(submitted.navigated, true, "Enter submits a focused form field");
+  const submittedUrl = await ok("evaluate", { code: "location.pathname" });
+  assert.match(submittedUrl.value, /\/second\.html$/);
 
   const closed = await ok("close_session", {});
   assert.ok(closed.closed >= 1);
